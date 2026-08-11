@@ -1,0 +1,109 @@
+version: "3.9"
+
+# ============================================
+# AsyncAgentSystem - Docker Compose
+# ============================================
+# 启动方式:
+#   全部服务: docker compose up -d
+#   仅 API:   docker compose up api -d
+#   仅 Worker: docker compose up worker -d
+#
+# 外部依赖:
+#   - Ollama 需要单独启动 (本地 GPU 推理)
+#   - 或使用 ollama 服务容器 (CPU 模式)
+
+services:
+  # ─── Redis (任务队列) ─────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: agent-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy allkeys-lru
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  # ─── PostgreSQL (Checkpointer) ────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: agent-postgres
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_DB: agent_system
+      POSTGRES_USER: agent
+      POSTGRES_PASSWORD: agent_secret
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init_db.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agent -d agent_system"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  # ─── API Server (FastAPI) ────────────────
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: api
+    container_name: agent-api
+    ports:
+      - "8000:8000"
+    environment:
+      - REDIS_HOST=redis
+      - POSTGRES_HOST=postgres
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      - CHROMA_PERSIST_DIR=/app/data/chroma_db
+    volumes:
+      - app_data:/app/data
+      - ./src:/app/src:ro
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    command: python -m uvicorn src.api.main:app --host 0.0.0.0 --port 8000
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  # ─── Worker Pool ──────────────────────────
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: worker
+    container_name: agent-worker
+    environment:
+      - REDIS_HOST=redis
+      - POSTGRES_HOST=postgres
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      - CHROMA_PERSIST_DIR=/app/data/chroma_db
+      - WORKER_POOL_SIZE=${WORKER_POOL_SIZE:-2}
+      - WORKER_SEMAPHORE_LIMIT=${WORKER_SEMAPHORE_LIMIT:-2}
+    volumes:
+      - app_data:/app/data
+      - ./src:/app/src:ro
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    command: python -m src.worker.pool
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  redis_data:
+  postgres_data:
+  app_data:
